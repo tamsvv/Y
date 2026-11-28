@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Teleport Cam</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0f1115;color:#f2f4f8;font:15px system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;min-height:100vh;padding:8px}
+h1{font-size:18px;margin:6px 0}
+canvas{width:100%;max-width:480px;background:#000;border-radius:12px}
+#msg{min-height:40px;margin:8px 0;text-align:center;color:#9cf;max-width:480px}
+.row{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;max-width:480px}
+button{background:#1f2937;color:#fff;border:1px solid #374151;border-radius:10px;padding:12px 14px;font-size:15px}
+button:disabled{opacity:.4}
+button.on{background:#b91c1c}
+small{color:#889;max-width:480px;text-align:center;margin-top:10px}
+</style>
+</head>
+<body>
+<h1>Teleport Cam</h1>
+<canvas id="cv" width="640" height="480"></canvas>
+<div id="msg">Bấm "Bật camera" để bắt đầu.</div>
+<div class="row">
+  <button id="camBtn" onclick="startCam()">Bật camera</button>
+  <button id="bgBtn" onclick="capBg()" disabled>Chụp nền (5s)</button>
+  <button id="togBtn" onclick="toggle()" disabled>Ẩn / Hiện</button>
+  <button id="recBtn" onclick="recToggle()" disabled>● Quay</button>
+  <button id="shareBtn" onclick="share()" disabled>Gửi Zalo</button>
+  <button id="saveBtn" onclick="save()" disabled>Lưu máy</button>
+</div>
+<small>Cách dùng: bật camera, giữ máy cố định, bấm "Chụp nền" rồi bước ra khỏi khung hình. Quay lại, bấm "Quay", đưa hai ngón tay (trỏ + giữa) lên trán ~0,5 giây để biến mất; làm lại để hiện. Dừng quay, bấm "Gửi Zalo" và chọn Zalo trong bảng chia sẻ. Cần mở bằng HTTPS (website của bạn) và có mạng lần đầu để tải mô hình nhận diện tay.</small>
+
+<script type="module">
+const CDN='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/';
+const MODEL='https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const $=id=>document.getElementById(id);
+const cv=$('cv'),ctx=cv.getContext('2d'),vid=document.createElement('video');
+vid.playsInline=true;vid.muted=true;
+let hand,stream,bg=null,hidden=false,anim=null,holdStart=0,armed=true,rec,chunks=[],blob=null,ac,fxDest;
+const msg=t=>$('msg').textContent=t;
+
+window.startCam=async()=>{
+  $('camBtn').disabled=true;
+  try{
+    const v={facingMode:'user',width:{ideal:1280},height:{ideal:720}};
+    try{stream=await navigator.mediaDevices.getUserMedia({video:v,audio:true});}
+    catch(e){stream=await navigator.mediaDevices.getUserMedia({video:v,audio:false});}
+    vid.srcObject=stream;await vid.play();
+    cv.width=vid.videoWidth;cv.height=vid.videoHeight;
+    ac=new AudioContext();fxDest=ac.createMediaStreamDestination();
+    const at=stream.getAudioTracks();
+    if(at.length)ac.createMediaStreamSource(new MediaStream(at)).connect(fxDest);
+    msg('Đang tải mô hình nhận diện tay...');
+    const {HandLandmarker,FilesetResolver}=await import(CDN+'vision_bundle.mjs');
+    const fs=await FilesetResolver.forVisionTasks(CDN+'wasm');
+    hand=await HandLandmarker.createFromOptions(fs,{baseOptions:{modelAssetPath:MODEL,delegate:'GPU'},runningMode:'VIDEO',numHands:1});
+    ['bgBtn','togBtn','recBtn'].forEach(i=>$(i).disabled=false);
+    msg('Sẵn sàng. Bấm "Chụp nền" rồi bước ra khỏi khung hình.');
+    loop();
+  }catch(e){msg('Lỗi: '+e.message);$('camBtn').disabled=false;}
+};
+
+window.capBg=()=>{
+  let n=5;msg('Bước ra khỏi khung hình... '+n);
+  const iv=setInterval(()=>{
+    n--;
+    if(n>0){msg('Bước ra khỏi khung hình... '+n);return;}
+    clearInterval(iv);
+    bg=document.createElement('canvas');bg.width=cv.width;bg.height=cv.height;
+    const b=bg.getContext('2d');b.translate(cv.width,0);b.scale(-1,1);
+    b.drawImage(vid,0,0,cv.width,cv.height);
+    hidden=false;anim=null;msg('Đã chụp nền. Làm cử chỉ hai ngón lên trán để biến mất.');
+  },1000);
+};
+
+window.toggle=()=>{
+  if(!bg){msg('Chưa có ảnh nền. Bấm "Chụp nền" trước.');return;}
+  if(anim)return;
+  hidden=!hidden;anim={t0:performance.now(),toHidden:hidden};whoosh();
+};
+
+function whoosh(){
+  if(!ac)return;ac.resume();
+  const t=ac.currentTime,o=ac.createOscillator(),g=ac.createGain();
+  o.type='sine';o.frequency.setValueAtTime(300,t);
+  o.frequency.exponentialRampToValueAtTime(1800,t+.5);
+  g.gain.setValueAtTime(.0001,t);
+  g.gain.exponentialRampToValueAtTime(.4,t+.1);
+  g.gain.exponentialRampToValueAtTime(.0001,t+.7);
+  o.connect(g);g.connect(ac.destination);g.connect(fxDest);
+  o.start(t);o.stop(t+.75);
+}
+
+function twoFingers(l){
+  const up=(t,p)=>l[t].y<l[p].y-.02,dn=(t,p)=>l[t].y>l[p].y;
+  return up(8,6)&&up(12,10)&&dn(16,14)&&dn(20,18)&&l[8].y<.45;
+}
+
+function loop(){
+  const W=cv.width,H=cv.height,now=performance.now();
+  ctx.save();ctx.translate(W,0);ctx.scale(-1,1);ctx.drawImage(vid,0,0,W,H);ctx.restore();
+  let x=null;
+  if(bg){
+    if(anim){
+      const p=Math.min(1,(now-anim.t0)/800);x=p*W;
+      ctx.save();ctx.beginPath();
+      if(anim.toHidden)ctx.rect(0,0,x,H);else ctx.rect(x,0,W-x,H);
+      ctx.clip();ctx.drawImage(bg,0,0);ctx.restore();
+      if(p>=1)anim=null;
+    }else if(hidden)ctx.drawImage(bg,0,0);
+  }
+  if(x!==null){
+    const g=ctx.createLinearGradient(x-60,0,x+60,0);
+    g.addColorStop(0,'rgba(120,200,255,0)');g.addColorStop(.5,'rgba(255,255,255,.9)');g.addColorStop(1,'rgba(120,200,255,0)');
+    ctx.save();ctx.globalCompositeOperation='lighter';ctx.fillStyle=g;ctx.fillRect(x-60,0,120,H);ctx.restore();
+  }
+  if(bg&&hand&&!anim){
+    const r=hand.detectForVideo(vid,now);
+    const ok=r.landmarks&&r.landmarks[0]&&twoFingers(r.landmarks[0]);
+    if(ok&&armed){
+      if(!holdStart)holdStart=now;
+      else if(now-holdStart>500){toggle();armed=false;holdStart=0;}
+    }else if(!ok){holdStart=0;armed=true;}
+  }
+  requestAnimationFrame(loop);
+}
+
+window.recToggle=()=>{
+  const b=$('recBtn');
+  if(rec&&rec.state==='recording'){rec.stop();return;}
+  const out=cv.captureStream(30);
+  fxDest.stream.getAudioTracks().forEach(t=>out.addTrack(t));
+  const mt=['video/mp4','video/webm;codecs=vp9,opus','video/webm'].find(m=>MediaRecorder.isTypeSupported(m));
+  rec=new MediaRecorder(out,{mimeType:mt,videoBitsPerSecond:4e6});
+  chunks=[];
+  rec.ondataavailable=e=>e.data.size&&chunks.push(e.data);
+  rec.onstop=()=>{
+    blob=new Blob(chunks,{type:mt.split(';')[0]});
+    b.textContent='● Quay';b.classList.remove('on');
+    $('shareBtn').disabled=$('saveBtn').disabled=false;
+    msg('Đã quay xong ('+(blob.size/1e6).toFixed(1)+' MB). Bấm "Gửi Zalo".'+(blob.type.includes('webm')?' Lưu ý: máy xuất file webm, Zalo có thể không phát được.':''));
+  };
+  rec.start();b.textContent='■ Dừng';b.classList.add('on');
+  $('shareBtn').disabled=$('saveBtn').disabled=true;msg('Đang quay...');
+};
+
+const mkFile=()=>new File([blob],'teleport.'+(blob.type.includes('mp4')?'mp4':'webm'),{type:blob.type});
+window.share=async()=>{
+  const f=mkFile();
+  try{
+    if(navigator.canShare&&navigator.canShare({files:[f]}))await navigator.share({files:[f],title:'Teleport Cam'});
+    else save();
+  }catch(e){if(e.name!=='AbortError')msg('Không chia sẻ được: '+e.message);}
+};
+window.save=()=>{
+  const f=mkFile(),a=document.createElement('a');
+  a.href=URL.createObjectURL(f);a.download=f.name;a.click();
+};
+</script>
+</body>
+</html>
